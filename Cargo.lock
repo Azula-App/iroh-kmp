@@ -1327,8 +1327,6 @@ checksum = "d98f6fed1fde3f8c21bc40a1abb88dd75e67924f9cffc3ef95607bad8017f8e2"
 [[package]]
 name = "iroh"
 version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40ac5d8330439176254581b6db4bc6f1d947d7cc741fda4e04b96d758addf1db"
 dependencies = [
  "backon",
  "blake3",
@@ -1419,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "iroh-kmp"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "iroh",
  "iroh-tickets",

@@ -1,6 +1,6 @@
 [package]
 name = "iroh-kmp"
-version = "0.2.3"
+version = "0.2.4"
 edition = "2021"
 publish = false
 description = "Minimal UniFFI wrapper around iroh for Kotlin Multiplatform (Gobley/JNI bindings)."
@@ -21,6 +21,10 @@ thiserror = "2.0"
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = "0.1"
 jni = "0.21"
+
+# iroh 1.5.0 with the QAD-cache fix (n0-computer/iroh#4715); see patches/README.md.
+[patch.crates-io]
+iroh = { path = "patches/iroh-1.5.0" }
 
 [profile.release]
 lto = true
