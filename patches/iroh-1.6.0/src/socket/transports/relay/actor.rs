@@ -49,7 +49,7 @@ use iroh_relay::{
 };
 use n0_error::{AnyError, e, stack_error};
 use n0_future::{
-    FuturesUnorderedBounded, MaybeFuture, SinkExt, StreamExt,
+    FuturesUnorderedBounded, SinkExt, StreamExt,
     task::{JoinError, JoinSet},
     time::{self, Duration, Instant, MissedTickBehavior},
 };
@@ -60,6 +60,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, Level, debug, error, event, info, info_span, instrument, trace, warn};
 use url::Url;
 
+use super::RelaySendReceiver;
 #[cfg(not(wasm_browser))]
 use crate::dns::DnsResolver;
 use crate::{endpoint::RelayStatus, net_report::Report, socket::Metrics as SocketMetrics};
@@ -213,6 +214,7 @@ struct RelayConnectionOptions {
     #[cfg(not(wasm_browser))]
     dns_resolver: DnsResolver,
     proxy_url: Option<Url>,
+    min_protocol_version: crate::RelayProtocolVersion,
     prefer_ipv6: Arc<AtomicBool>,
     tls_config: rustls::ClientConfig,
     auth_token: Option<String>,
@@ -302,6 +304,7 @@ impl ActiveRelayActor {
             #[cfg(not(wasm_browser))]
             dns_resolver,
             proxy_url,
+            min_protocol_version,
             prefer_ipv6,
             tls_config,
             auth_token,
@@ -314,6 +317,7 @@ impl ActiveRelayActor {
             dns_resolver,
         )
         .tls_client_config(tls_config)
+        .min_protocol_version(min_protocol_version)
         .address_family_selector(move || prefer_ipv6.load(Ordering::Relaxed));
         if let Some(proxy_url) = proxy_url {
             builder = builder.proxy_url(proxy_url);
@@ -987,6 +991,8 @@ pub(crate) struct Config {
     pub dns_resolver: DnsResolver,
     /// Proxy
     pub proxy_url: Option<Url>,
+    /// Minimum relay protocol version allowed during negotiation for all relay connections.
+    pub min_protocol_version: crate::RelayProtocolVersion,
     /// If the last net_report report, reports IPv6 to be available.
     pub ipv6_reported: Arc<AtomicBool>,
     pub tls_config: rustls::ClientConfig,
@@ -1064,13 +1070,24 @@ impl Eq for RelayConnectionState {}
 #[derive(Debug)]
 pub(crate) struct RelayConnectionFailure {
     error: AnyError,
-    auth_denied_reason: Option<String>,
+    kind: FailureKind,
+}
+
+/// Classifies the failures that retrying usually won't fix.
+#[derive(Debug)]
+enum FailureKind {
+    /// The relay server denied our authentication.
+    AuthDenied { reason: String },
+    /// The relay server supports none of the protocol versions we offered.
+    NoCommonProtocolVersion,
+    /// Anything else, such as network errors.
+    Other,
 }
 
 impl RelayConnectionFailure {
     fn new(error: RelayConnectionError) -> Self {
         Self {
-            auth_denied_reason: auth_denied_reason(&error).map(ToOwned::to_owned),
+            kind: FailureKind::of(&error),
             error: AnyError::from(error),
         }
     }
@@ -1082,26 +1099,37 @@ impl RelayConnectionFailure {
 
     /// Returns the reason if the relay server denied our authentication.
     pub(crate) fn auth_denied_reason(&self) -> Option<&str> {
-        self.auth_denied_reason.as_deref()
+        match &self.kind {
+            FailureKind::AuthDenied { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the relay server supports none of the protocol versions we offered.
+    pub(crate) fn is_protocol_incompatible(&self) -> bool {
+        matches!(self.kind, FailureKind::NoCommonProtocolVersion)
     }
 }
 
-/// Returns the reason if `error` was caused by the relay server denying our authentication.
-fn auth_denied_reason(error: &RelayConnectionError) -> Option<&str> {
-    match error {
-        RelayConnectionError::Dial {
-            source:
-                DialError::Connect {
-                    source:
-                        ConnectError::Handshake {
-                            source: handshake::Error::ServerDeniedAuth { reason, .. },
-                            ..
-                        },
-                    ..
-                },
+impl FailureKind {
+    fn of(error: &RelayConnectionError) -> Self {
+        let RelayConnectionError::Dial {
+            source: DialError::Connect { source, .. },
             ..
-        } => Some(reason),
-        _ => None,
+        } = error
+        else {
+            return Self::Other;
+        };
+        match source {
+            ConnectError::Handshake {
+                source: handshake::Error::ServerDeniedAuth { reason, .. },
+                ..
+            } => Self::AuthDenied {
+                reason: reason.clone(),
+            },
+            ConnectError::NoCommonProtocolVersion { .. } => Self::NoCommonProtocolVersion,
+            _ => Self::Other,
+        }
     }
 }
 
@@ -1178,12 +1206,8 @@ impl RelayActor {
     pub(super) async fn run(
         mut self,
         mut receiver: mpsc::Receiver<RelayActorMessage>,
-        mut datagram_send_channel: mpsc::Receiver<RelaySendItem>,
+        mut datagram_send_channel: RelaySendReceiver,
     ) {
-        // When this future is present, it is sending pending datagrams to an
-        // ActiveRelayActor.  We can not process further datagrams during this time.
-        let mut datagram_send_fut = std::pin::pin!(MaybeFuture::None);
-
         loop {
             tokio::select! {
                 biased;
@@ -1203,22 +1227,13 @@ impl RelayActor {
                     let cancel_token = self.cancel_token.child_token();
                     cancel_token.run_until_cancelled(self.handle_msg(msg)).await;
                 }
-                // Only poll for new datagrams if we are not blocked on sending them.
-                item = datagram_send_channel.recv(), if datagram_send_fut.is_none() => {
+                item = datagram_send_channel.recv() => {
                     let Some(item) = item else {
                         debug!("Datagram send channel dropped, shutting down.");
                         break;
                     };
                     let token = self.cancel_token.child_token();
-                    if let Some(Some(fut)) = token.run_until_cancelled(
-                        self.try_send_datagram(item)
-                    ).await {
-                        datagram_send_fut.as_mut().set_future(fut);
-                    }
-                }
-                // Only poll this future if it is in use.
-                _ = &mut datagram_send_fut, if datagram_send_fut.is_some() => {
-                    datagram_send_fut.as_mut().set_none();
+                    token.run_until_cancelled(self.try_send_datagram(item)).await;
                 }
             }
         }
@@ -1246,33 +1261,31 @@ impl RelayActor {
         }
     }
 
-    /// Sends datagrams to the correct [`ActiveRelayActor`], or returns a future.
-    ///
-    /// If the datagram can not be sent immediately, because the destination channel is
-    /// full, a future is returned that will complete once the datagrams have been sent to
-    /// the [`ActiveRelayActor`].
-    async fn try_send_datagram(
-        &mut self,
-        item: RelaySendItem,
-    ) -> Option<impl Future<Output = ()> + use<>> {
+    /// Sends datagrams to the correct [`ActiveRelayActor`], or drops them if its queue is full.
+    async fn try_send_datagram(&mut self, item: RelaySendItem) {
         let url = item.url.clone();
         let handle = self
             .active_relay_handle_for_endpoint(&item.url, &item.remote_endpoint)
             .await;
         match handle.datagrams_send_queue.try_send(item) {
-            Ok(()) => None,
+            Ok(()) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 warn!(?url, "Dropped datagram(s): ActiveRelayActor closed.");
-                None
             }
             Err(mpsc::error::TrySendError::Full(item)) => {
-                let sender = handle.datagrams_send_queue.clone();
-                let fut = async move {
-                    if sender.send(item).await.is_err() {
-                        warn!(?url, "Dropped datagram(s): ActiveRelayActor closed.");
-                    }
-                };
-                Some(fut)
+                // We do not want to block the datagrams for every other relay on this one.
+                // Instead we let noq handle this as a lost datagram.
+                let datagrams = item.datagrams.segment_size.map_or(1, |size| {
+                    item.datagrams.contents.len().div_ceil(size.get().into())
+                });
+                self.config
+                    .metrics
+                    .send_relay_queue_full
+                    .inc_by(datagrams as _);
+                trace!(
+                    ?url,
+                    "Dropped datagram(s): ActiveRelayActor send queue full."
+                );
             }
         }
     }
@@ -1298,16 +1311,17 @@ impl RelayActor {
             self.config
                 .my_relay
                 .set(relay_url.clone(), RelayConnectionState::Connecting);
-            self.set_home_relay(relay_url).await;
+            self.set_home_relay(Some(relay_url)).await;
         } else {
             self.config.my_relay.clear();
+            self.set_home_relay(None).await;
         }
     }
 
-    async fn set_home_relay(&mut self, home_url: RelayUrl) {
-        let home_url_ref = &home_url;
+    async fn set_home_relay(&mut self, home_url: Option<RelayUrl>) {
+        let home_url_ref = home_url.as_ref();
         n0_future::join_all(self.active_relays.iter().map(|(url, handle)| async move {
-            let is_preferred = url == home_url_ref;
+            let is_preferred = Some(url) == home_url_ref;
             handle
                 .inbox_addr
                 .send(ActiveRelayMessage::SetHomeRelay(is_preferred))
@@ -1316,7 +1330,9 @@ impl RelayActor {
         }))
         .await;
         // Ensure we have an ActiveRelayActor for the current home relay.
-        self.active_relay_handle(home_url);
+        if let Some(home_url) = home_url {
+            self.active_relay_handle(home_url);
+        }
     }
 
     /// Returns the handle for the [`ActiveRelayActor`] to reach `remote_endpoint`.
@@ -1399,6 +1415,7 @@ impl RelayActor {
             #[cfg(not(wasm_browser))]
             dns_resolver: self.config.dns_resolver.clone(),
             proxy_url: self.config.proxy_url.clone(),
+            min_protocol_version: self.config.min_protocol_version,
             prefer_ipv6: self.config.ipv6_reported.clone(),
             tls_config: self.config.tls_config.clone(),
             auth_token,
@@ -1573,9 +1590,10 @@ mod tests {
     use tracing::{Instrument, info, info_span};
 
     use super::{
-        ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayMessage, ActiveRelayPrioMessage,
-        Config, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayActorMessage, RelayConnectionOptions,
-        RelayMap, RelayRecvDatagram, RelaySendItem, UNDELIVERABLE_DATAGRAM_TIMEOUT,
+        ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle, ActiveRelayMessage,
+        ActiveRelayPrioMessage, Config, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayActorMessage,
+        RelayConnectionOptions, RelayMap, RelayRecvDatagram, RelaySendItem, RelaySendReceiver,
+        Report, UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
     use crate::{dns::DnsResolver, metrics::SocketMetrics, test_utils};
 
@@ -1590,6 +1608,7 @@ mod tests {
             secret_key: SecretKey::from_bytes(&[0u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
+            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
@@ -1608,6 +1627,55 @@ mod tests {
 
         assert!(actor.active_relay_tasks.is_empty());
         assert!(logs_contain("ActiveRelayActor cancelled"));
+    }
+
+    #[tokio::test]
+    async fn no_preferred_relay_demotes_home_relay() {
+        let (relay_datagram_recv_queue, _recv_rx) = mpsc::channel(1);
+        let config = Config {
+            my_relay: Default::default(),
+            secret_key: SecretKey::from_bytes(&[0u8; 32]),
+            dns_resolver: DnsResolver::new(),
+            proxy_url: None,
+            ipv6_reported: Arc::new(AtomicBool::new(false)),
+            tls_config: CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+            metrics: Default::default(),
+            relay_map: RelayMap::empty(),
+            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+        };
+        let mut actor =
+            RelayActor::new(config, relay_datagram_recv_queue, CancellationToken::new());
+        let url: RelayUrl = "https://relay.invalid".parse().unwrap();
+        let (prio_inbox_addr, _prio_inbox_rx) = mpsc::channel(1);
+        let (inbox_addr, mut inbox_rx) = mpsc::channel(1);
+        let (datagrams_send_queue, _datagrams_send_rx) = mpsc::channel(1);
+        let handle = ActiveRelayHandle {
+            prio_inbox_addr,
+            inbox_addr,
+            datagrams_send_queue,
+        };
+        actor.active_relays.insert(url.clone(), handle);
+
+        let report = Report {
+            preferred_relay: Some(url),
+            ..Default::default()
+        };
+        actor.on_network_change(report).await;
+        let msg = inbox_rx.try_recv();
+        assert!(
+            matches!(msg, Ok(ActiveRelayMessage::SetHomeRelay(true))),
+            "{msg:?}"
+        );
+
+        actor.on_network_change(Report::default()).await;
+        assert_eq!(actor.config.my_relay.get(), None);
+        let msg = inbox_rx.try_recv();
+        assert!(
+            matches!(msg, Ok(ActiveRelayMessage::SetHomeRelay(false))),
+            "{msg:?}"
+        );
     }
 
     /// Starts a new [`ActiveRelayActor`].
@@ -1633,6 +1701,7 @@ mod tests {
                 secret_key,
                 dns_resolver: DnsResolver::new(),
                 proxy_url: None,
+                min_protocol_version: crate::RelayProtocolVersion::OLDEST,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()
                     .client_config(default_provider())
@@ -1745,7 +1814,9 @@ mod tests {
     }
 
     /// Starts a [`RelayActor`] and returns its inbox, both datagram queues and its task.
-    fn setup_relay_actor() -> (
+    fn setup_relay_actor(
+        metrics: Arc<SocketMetrics>,
+    ) -> (
         mpsc::Sender<RelayActorMessage>,
         mpsc::Sender<RelaySendItem>,
         mpsc::Receiver<RelayRecvDatagram>,
@@ -1757,16 +1828,21 @@ mod tests {
             secret_key: SecretKey::from_bytes(&[1u8; 32]),
             dns_resolver: DnsResolver::new(),
             proxy_url: None,
+            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
             ipv6_reported: Arc::new(AtomicBool::new(false)),
             tls_config: CaTlsConfig::insecure_skip_verify()
                 .client_config(default_provider())
                 .expect("infallible"),
-            metrics: Default::default(),
+            metrics,
             relay_map: RelayMap::empty(),
         };
         let actor = RelayActor::new(config, datagram_recv_tx, CancellationToken::new());
         let (msg_tx, msg_rx) = mpsc::channel(128);
-        let (datagram_send_tx, datagram_send_rx) = mpsc::channel(256);
+        let (datagram_send_tx, receiver) = mpsc::channel(256);
+        let datagram_send_rx = RelaySendReceiver {
+            receiver,
+            space: Default::default(),
+        };
         let task = AbortOnDropHandle::new(tokio::spawn(actor.run(msg_rx, datagram_send_rx)));
         (msg_tx, datagram_send_tx, datagram_recv_rx, task)
     }
@@ -1980,7 +2056,8 @@ mod tests {
     async fn undialable_relay_does_not_stall_relay_actor_on_network_changes() -> Result {
         let (_relay_map, relay_url, _server) = test_utils::run_relay_server().await?;
         let (peer_endpoint, _echo_endpoint_task) = start_echo_endpoint(relay_url.clone());
-        let (msg_tx, datagram_send_tx, mut datagram_recv_rx, _task) = setup_relay_actor();
+        let (msg_tx, datagram_send_tx, mut datagram_recv_rx, _task) =
+            setup_relay_actor(Default::default());
         let undialable = RelaySendItem {
             remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
             url: "x://h/".parse().unwrap(),
@@ -2114,6 +2191,43 @@ mod tests {
     }
 
     #[tokio::test]
+    #[traced_test]
+    async fn undialable_relay_does_not_block_datagrams_to_other_relays() -> Result {
+        let (_relay_map, relay_url, _server) = test_utils::run_relay_server().await?;
+        let (peer_endpoint, _echo_endpoint_task) = start_echo_endpoint(relay_url.clone());
+        let metrics = Arc::new(SocketMetrics::default());
+        let (_msg_tx, datagram_send_tx, mut datagram_recv_rx, _task) =
+            setup_relay_actor(metrics.clone());
+        let hello = RelaySendItem {
+            remote_endpoint: peer_endpoint,
+            url: relay_url,
+            datagrams: Datagrams::from(b"hello"),
+        };
+        send_recv_echo(hello.clone(), &datagram_send_tx, &mut datagram_recv_rx).await?;
+
+        let undialable = RelaySendItem {
+            remote_endpoint: SecretKey::from_bytes(&[2u8; 32]).public(),
+            url: "foo://x/".parse().unwrap(),
+            datagrams: Datagrams::from(b"lost"),
+        };
+        for _ in 0..100 {
+            datagram_send_tx
+                .send(undialable.clone())
+                .await
+                .std_context("relay actor alive")?;
+        }
+
+        tokio::time::timeout(
+            UNDELIVERABLE_DATAGRAM_TIMEOUT,
+            send_recv_echo(hello, &datagram_send_tx, &mut datagram_recv_rx),
+        )
+        .await
+        .std_context("datagrams to the working relay stalled")??;
+        assert!(metrics.send_relay_queue_full.get() > 0);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_ping_tracker() {
         tokio::time::pause();
         let mut tracker = PingTracker::default();
@@ -2163,6 +2277,7 @@ mod tests {
                 secret_key,
                 dns_resolver: DnsResolver::new(),
                 proxy_url: None,
+                min_protocol_version: crate::RelayProtocolVersion::OLDEST,
                 prefer_ipv6: Arc::new(AtomicBool::new(true)),
                 tls_config: CaTlsConfig::insecure_skip_verify()
                     .client_config(default_provider())
