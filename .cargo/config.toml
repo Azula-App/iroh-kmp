@@ -3,5 +3,16 @@
 # links iOS at min 10.0, producing an "undefined symbol" link error. Pinning the
 # deployment target keeps the C compile and the Rust link in agreement.
 # (Harmless on Android/JVM targets, which ignore it.)
+#
+# Otherwise those C deps take the build machine's macOS as their minimum.
+# 11.0 is the first Apple Silicon release.
 [env]
 IPHONEOS_DEPLOYMENT_TARGET = "13.0"
+MACOSX_DEPLOYMENT_TARGET = "11.0"
+
+# Stripping can misalign the dylib's string table, which macOS 27 refuses to load.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "strip=none"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "strip=none"]
